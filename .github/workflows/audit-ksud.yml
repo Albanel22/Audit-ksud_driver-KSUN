@@ -1,0 +1,118 @@
+name: audit-ksud
+
+on:
+  workflow_dispatch:
+    inputs:
+      driver_ref:
+        description: "Réf du driver KernelSU-Next (branche/tag/commit)"
+        required: true
+        default: "legacy"
+      driver_repo:
+        description: "Dépôt du driver"
+        required: true
+        default: "KernelSU-Next/KernelSU-Next"
+      ksud_ref:
+        description: "Réf pour ksud (branche/tag/commit)"
+        required: true
+        default: "dev"
+      ksud_repo:
+        description: "Dépôt pour ksud"
+        required: true
+        default: "KernelSU-Next/KernelSU-Next"
+      ksud_bin_path:
+        description: "Chemin optionnel vers un binaire ksud déjà compilé (vide = pas d'inspection binaire)"
+        required: false
+        default: ""
+
+  push:
+    paths:
+      - "scripts/audit-ksud.sh"
+      - ".github/workflows/audit-ksud.yml"
+
+jobs:
+  audit:
+    name: "Audit ksud <-> driver"
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout audit repo
+        uses: actions/checkout@v4
+
+      - name: Installer outils
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq binutils git curl jq
+
+      - name: Cloner driver
+        run: |
+          git clone --depth 1 --branch "${{ inputs.driver_ref }}" \
+            "https://github.com/${{ inputs.driver_repo }}.git" \
+            driver-src || {
+              echo "::error::Clone driver échoué (ref=${{ inputs.driver_ref }})"; exit 1;
+            }
+          echo "DRIVER_DIR=$PWD/driver-src" >> "$GITHUB_ENV"
+
+      - name: Cloner ksud
+        run: |
+          git clone --depth 1 --branch "${{ inputs.ksud_ref }}" \
+            "https://github.com/${{ inputs.ksud_repo }}.git" \
+            ksud-src || {
+              echo "::error::Clone ksud échoué (ref=${{ inputs.ksud_ref }})"; exit 1;
+            }
+          echo "KSUD_SRC_DIR=$PWD/ksud-src" >> "$GITHUB_ENV"
+
+      - name: Vérifier présence userspace/ksud
+        run: |
+          if [[ ! -d "$KSUD_SRC_DIR/userspace/ksud" ]]; then
+            echo "::warning::userspace/ksud absent de ${{ inputs.ksud_ref }}"
+          fi
+
+      - name: Rendre le script exécutable
+        run: chmod +x scripts/audit-ksud.sh
+
+      - name: Lancer l'audit
+        id: audit
+        env:
+          KSUD_BIN: ${{ inputs.ksud_bin_path }}
+        run: |
+          set +e
+          ./scripts/audit-ksud.sh \
+            "$DRIVER_DIR" \
+            "$KSUD_SRC_DIR" \
+            "${KSUD_BIN:-}" \
+            2>&1 | tee audit-console.log
+          rc=${PIPESTATUS[0]}
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Upload rapport .txt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: audit-ksud-report
+          path: |
+            audit-ksud-report.txt
+            audit-console.log
+          retention-days: 30
+
+      - name: Résumé dans le job
+        if: always()
+        run: |
+          {
+            echo "## Audit ksud <-> driver"
+            echo ""
+            echo "- driver : \`${{ inputs.driver_repo }}@${{ inputs.driver_ref }}\`"
+            echo "- ksud   : \`${{ inputs.ksud_repo }}@${{ inputs.ksud_ref }}\`"
+            echo "- rc     : \`${{ steps.audit.outputs.rc }}\`"
+            echo ""
+            echo '```'
+            tail -40 audit-ksud-report.txt || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Échouer si INCOMPATIBLE
+        if: steps.audit.outputs.rc == '2' || steps.audit.outputs.rc == '3'
+        run: |
+          echo "::error::Audit ksud INCOMPATIBLE (rc=${{ steps.audit.outputs.rc }}). Voir artifact."
+          exit 1
